@@ -19,7 +19,7 @@ import {
   getAssociatedTokenAddressSync,
   createAssociatedTokenAccountIdempotentInstruction,
 } from "@solana/spl-token";
-import { SystemProgram, TransactionInstruction } from "@solana/web3.js";
+import { type AccountMeta, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { Program, BN } from "@coral-xyz/anchor";
 import type { Idl } from '@coral-xyz/anchor';
 
