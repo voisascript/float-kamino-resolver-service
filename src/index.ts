@@ -83,6 +83,11 @@ app.post('/resolve-kamino', async (req, res) => {
       rpcUrl: RPC_URL
     });
 
+    console.log('depositAccounts keys', Object.keys(resolved.depositAccounts ?? {}));
+    console.log('withdrawAccounts keys', Object.keys(resolved.withdrawAccounts ?? {}));
+    console.log('withdrawAccounts', JSON.stringify(resolved.withdrawAccounts, null, 2));
+    console.log('vaultAddress', resolved.vaultAddress);
+
     // Minimal stub program object — builders only need resolved + pubkeys
     const ctx = {
       program: null as any,
@@ -95,8 +100,21 @@ app.post('/resolve-kamino', async (req, res) => {
       resolved
     } satisfies FloatKaminoContext;
 
-    const deploy = buildDeployToKaminoAccounts(ctx);
-    const recall = buildRecallFromKaminoAccounts(ctx);
+    let deploy, recall, recallError;
+    try {
+      deploy = buildDeployToKaminoAccounts(ctx);
+    } catch (e) {
+      console.error('deploy build failed', e);
+      throw e;
+    }
+    try {
+      recall = buildRecallFromKaminoAccounts(ctx);
+    } catch (e) {
+      recallError = e;
+      console.error('recall build failed', e);
+      // still return deploy so you can test deposit→deploy
+      recall = null;
+    }
 
     // Cache-friendly payload (all base58)
     return res.json({
@@ -109,10 +127,11 @@ app.post('/resolve-kamino', async (req, res) => {
         accounts: accountsToBase58(deploy.accounts),
         remainingAccounts: deploy.remainingAccounts.map(metaToJson)
       },
-      recall: {
+      recall: recall ? {
         accounts: accountsToBase58(recall.accounts),
         remainingAccounts: recall.remainingAccounts.map(metaToJson)
-      },
+      }: null,
+      recallError: recall ? undefined : String(recallError),
       resolvedAt: new Date().toISOString()
     });
   } catch (e) {

@@ -338,6 +338,37 @@ function asPublicKey(value: unknown, label: string): PublicKey {
   throw new Error(`Expected PublicKey-compatible value for ${label}, got ${typeof value}`);
 }
 
+/** Flatten one level of nested account groups from the SDK. */
+function flattenAccountMap(input: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...input };
+	for (const [key, value] of Object.entries(input)) {
+		if (
+			value &&
+			typeof value === 'object' &&
+			!Array.isArray(value) &&
+			!(value instanceof PublicKey)
+		) {
+			const nested = value as Record<string, unknown>;
+			// Heuristic: nested object whose values look like addresses / pubkeys
+			const vals = Object.values(nested);
+			if (
+				vals.length > 0 &&
+				vals.every(
+					(v) =>
+						typeof v === 'string' ||
+						v instanceof PublicKey ||
+						v == null
+				)
+			) {
+				for (const [nk, nv] of Object.entries(nested)) {
+					if (out[nk] == null) out[nk] = nv;
+				}
+			}
+		}
+	}
+	return out;
+}
+
 function pick(
   record: Record<string, unknown>,
   keys: string[],
@@ -351,6 +382,23 @@ function pick(
   throw new Error(
     `Missing required Kamino account field for ${label}. Tried: ${keys.join(", ")}`,
   );
+}
+
+function pickOr(
+	record: Record<string, unknown>,
+	keys: string[],
+	fallback: PublicKey | null,
+	label: string
+): PublicKey {
+	for (const key of keys) {
+		if (record[key] != null) {
+			return asPublicKey(record[key], `${label}.${key}`);
+		}
+	}
+	if (fallback) return fallback;
+	throw new Error(
+		`Missing required Kamino account field for ${label}. Tried: ${keys.join(', ')}. Keys present: ${Object.keys(record).join(', ')}`
+	);
 }
 
 export function getPoolPda(
@@ -450,7 +498,15 @@ export function buildDeployToKaminoAccounts(ctx: FloatKaminoContext): {
   accounts: Record<string, PublicKey>;
   remainingAccounts: AccountMeta[];
 } {
-  const d = ctx.resolved.depositAccounts;
+  const w = flattenAccountMap(
+		(ctx.resolved.withdrawAccounts ?? {}) as Record<string, unknown>
+	);
+	// Prefer deposit map as secondary source for shared vault fields
+	const d = flattenAccountMap(
+		(ctx.resolved.depositAccounts ?? {}) as Record<string, unknown>
+	);
+	const merged = { ...d, ...w };
+  const vaultFallback = new PublicKey(ctx.resolved.vaultAddress);
   const tokenProgram = ctx.tokenProgram ?? TOKEN_PROGRAM_ID;
   const sharesTokenProgram = ctx.sharesTokenProgram ?? TOKEN_PROGRAM_ID;
 
@@ -475,13 +531,24 @@ export function buildDeployToKaminoAccounts(ctx: FloatKaminoContext): {
       ctx.poolPda,
       sharesTokenProgram,
     ),
-    vaultState: pick(d, ["vaultState", "vault_state", "vault"], "vaultState"),
-    tokenVault: pick(d, ["tokenVault", "token_vault"], "tokenVault"),
-    baseVaultAuthority: pick(
-      d,
-      ["baseVaultAuthority", "base_vault_authority"],
-      "baseVaultAuthority",
-    ),
+    vaultState: pickOr(
+			merged,
+			['vaultState', 'vault_state', 'vault'],
+			vaultFallback,
+			'vaultState'
+		),
+    tokenVault: pickOr(
+			merged,
+			['tokenVault', 'token_vault'],
+			null,
+			'tokenVault'
+		),
+    baseVaultAuthority: pickOr(
+			merged,
+			['baseVaultAuthority', 'base_vault_authority'],
+			null,
+			'baseVaultAuthority'
+		),
     sharesMint,
     eventAuthority: getKvaultEventAuthority(),
     kvaultProgram: DEVNET_KVAULT_PROGRAM,
@@ -502,92 +569,135 @@ export function buildDeployToKaminoAccounts(ctx: FloatKaminoContext): {
  * Matches the on-chain RecallFromKamino accounts struct.
  */
 export function buildRecallFromKaminoAccounts(ctx: FloatKaminoContext): {
-  accounts: Record<string, PublicKey>;
-  remainingAccounts: AccountMeta[];
+	accounts: Record<string, PublicKey>;
+	remainingAccounts: AccountMeta[];
 } {
-  const w = ctx.resolved.withdrawAccounts;
-  const tokenProgram = ctx.tokenProgram ?? TOKEN_PROGRAM_ID;
-  const sharesTokenProgram = ctx.sharesTokenProgram ?? TOKEN_PROGRAM_ID;
+	const w = flattenAccountMap(
+		(ctx.resolved.withdrawAccounts ?? {}) as Record<string, unknown>
+	);
+	// Prefer deposit map as secondary source for shared vault fields
+	const d = flattenAccountMap(
+		(ctx.resolved.depositAccounts ?? {}) as Record<string, unknown>
+	);
+	const merged = { ...d, ...w };
 
-  const sharesMint = asPublicKey(
-    ctx.resolved.sharesMint,
-    "sharesMint",
-  );
+	const vaultFallback = new PublicKey(ctx.resolved.vaultAddress);
+	const tokenProgram = ctx.tokenProgram ?? TOKEN_PROGRAM_ID;
+	const sharesTokenProgram = ctx.sharesTokenProgram ?? TOKEN_PROGRAM_ID;
+	const sharesMint = asPublicKey(ctx.resolved.sharesMint, 'sharesMint');
 
-  const accounts: Record<string, PublicKey> = {
-    creator: ctx.creator,
-    creatorAuthority: ctx.creatorAuthority,
-    group: ctx.groupPda,
-    pool: ctx.poolPda,
-    settlementMint: ctx.settlementMint,
-    poolTokenAccount: getPoolTokenAta(
-      ctx.settlementMint,
-      ctx.poolPda,
-      tokenProgram,
-    ),
-    poolSharesAccount: getPoolSharesAta(
-      sharesMint,
-      ctx.poolPda,
-      sharesTokenProgram,
-    ),
+	const accounts: Record<string, PublicKey> = {
+		creator: ctx.creator,
+		creatorAuthority: ctx.creatorAuthority,
+		group: ctx.groupPda,
+		pool: ctx.poolPda,
+		settlementMint: ctx.settlementMint,
+		poolTokenAccount: getPoolTokenAta(
+			ctx.settlementMint,
+			ctx.poolPda,
+			tokenProgram
+		),
+		poolSharesAccount: getPoolSharesAta(
+			sharesMint,
+			ctx.poolPda,
+			sharesTokenProgram
+		),
 
-    vaultState: pick(w, ["vaultState", "vault_state", "vault"], "vaultState"),
-    globalConfig: pick(w, ["globalConfig", "global_config"], "globalConfig"),
-    tokenVault: pick(w, ["tokenVault", "token_vault"], "tokenVault"),
-    baseVaultAuthority: pick(
-      w,
-      ["baseVaultAuthority", "base_vault_authority"],
-      "baseVaultAuthority",
-    ),
-    sharesMint,
-    investedVaultState: pick(
-      w,
-      ["investedVaultState", "invested_vault_state", "vaultState", "vault_state"],
-      "investedVaultState",
-    ),
-    reserve: pick(w, ["reserve"], "reserve"),
-    ctokenVault: pick(w, ["ctokenVault", "ctoken_vault", "cTokenVault"], "ctokenVault"),
-    lendingMarket: pick(w, ["lendingMarket", "lending_market"], "lendingMarket"),
-    lendingMarketAuthority: pick(
-      w,
-      ["lendingMarketAuthority", "lending_market_authority"],
-      "lendingMarketAuthority",
-    ),
-    reserveLiquiditySupply: pick(
-      w,
-      ["reserveLiquiditySupply", "reserve_liquidity_supply"],
-      "reserveLiquiditySupply",
-    ),
-    reserveCollateralMint: pick(
-      w,
-      ["reserveCollateralMint", "reserve_collateral_mint"],
-      "reserveCollateralMint",
-    ),
-    reserveCollateralTokenProgram: pick(
-      w,
-      [
-        "reserveCollateralTokenProgram",
-        "reserve_collateral_token_program",
-        "tokenProgram",
-        "token_program",
-      ],
-      "reserveCollateralTokenProgram",
-    ),
-    instructionSysvarAccount: new PublicKey(
-      "Sysvar1nstructions1111111111111111111111111",
-    ),
-    eventAuthority: getKvaultEventAuthority(),
-    kvaultProgram: DEVNET_KVAULT_PROGRAM,
-    klendProgram: DEVNET_KLEND_PROGRAM,
-    tokenProgram,
-    sharesTokenProgram,
-    associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
-  };
+		vaultState: pickOr(
+			merged,
+			['vaultState', 'vault_state', 'vault'],
+			vaultFallback,
+			'vaultState'
+		),
+		globalConfig: pickOr(
+			merged,
+			['globalConfig', 'global_config'],
+			null,
+			'globalConfig'
+		),
+		tokenVault: pickOr(
+			merged,
+			['tokenVault', 'token_vault'],
+			null,
+			'tokenVault'
+		),
+		baseVaultAuthority: pickOr(
+			merged,
+			['baseVaultAuthority', 'base_vault_authority'],
+			null,
+			'baseVaultAuthority'
+		),
+		sharesMint,
+		investedVaultState: pickOr(
+			merged,
+			['investedVaultState', 'invested_vault_state', 'vaultState', 'vault_state', 'vault'],
+			vaultFallback,
+			'investedVaultState'
+		),
+		reserve: pickOr(
+			merged,
+			['reserve'],
+			ctx.resolved.reserveAddress
+				? new PublicKey(ctx.resolved.reserveAddress)
+				: null,
+			'reserve'
+		),
+		ctokenVault: pickOr(
+			merged,
+			['ctokenVault', 'ctoken_vault', 'cTokenVault'],
+			null,
+			'ctokenVault'
+		),
+		lendingMarket: pickOr(
+			merged,
+			['lendingMarket', 'lending_market'],
+			null,
+			'lendingMarket'
+		),
+		lendingMarketAuthority: pickOr(
+			merged,
+			['lendingMarketAuthority', 'lending_market_authority'],
+			null,
+			'lendingMarketAuthority'
+		),
+		reserveLiquiditySupply: pickOr(
+			merged,
+			['reserveLiquiditySupply', 'reserve_liquidity_supply'],
+			null,
+			'reserveLiquiditySupply'
+		),
+		reserveCollateralMint: pickOr(
+			merged,
+			['reserveCollateralMint', 'reserve_collateral_mint'],
+			null,
+			'reserveCollateralMint'
+		),
+		reserveCollateralTokenProgram: pickOr(
+			merged,
+			[
+				'reserveCollateralTokenProgram',
+				'reserve_collateral_token_program',
+				'tokenProgram',
+				'token_program'
+			],
+			TOKEN_PROGRAM_ID,
+			'reserveCollateralTokenProgram'
+		),
+		instructionSysvarAccount: new PublicKey(
+			'Sysvar1nstructions1111111111111111111111111'
+		),
+		eventAuthority: getKvaultEventAuthority(),
+		kvaultProgram: DEVNET_KVAULT_PROGRAM,
+		klendProgram: DEVNET_KLEND_PROGRAM,
+		tokenProgram,
+		sharesTokenProgram,
+		associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID
+	};
 
-  return {
-    accounts,
-    remainingAccounts: ctx.resolved.withdrawRemainingAccounts,
-  };
+	return {
+		accounts,
+		remainingAccounts: ctx.resolved.withdrawRemainingAccounts
+	};
 }
 
 // ---------------------------------------------------------------------------
